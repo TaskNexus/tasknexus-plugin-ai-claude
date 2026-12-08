@@ -330,5 +330,52 @@ class FinalizeTests(unittest.TestCase):
         self.assertEqual(payload["mcpServers"]["gat"]["headers"]["Authorization"], "Bearer secret-lease")
 
 
+class ListModelsTests(unittest.TestCase):
+    def test_list_models_uses_anthropic_api_and_base_url(self):
+        from unittest.mock import patch
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "data": [
+                        {"id": "claude-sonnet-4-6"},
+                        {"id": "claude-opus-4-6"},
+                        {"id": "claude-sonnet-4-6"},
+                    ]
+                }).encode("utf-8")
+
+        captured = {}
+
+        def fake_urlopen(request, timeout=None):
+            captured["url"] = request.full_url
+            captured["headers"] = dict(request.header_items())
+            captured["timeout"] = timeout
+            return FakeResponse()
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            models = ClaudeProvider().list_models({
+                "env": {
+                    "ANTHROPIC_API_KEY": "sk-ant-test",
+                    "ANTHROPIC_BASE_URL": "https://proxy.example.com/v1/",
+                },
+                "timeout_seconds": 9,
+            })
+        self.assertEqual(models, ["claude-sonnet-4-6", "claude-opus-4-6"])
+        self.assertEqual(captured["url"], "https://proxy.example.com/v1/models")
+        self.assertEqual(captured["headers"]["X-api-key"], "sk-ant-test")
+        self.assertEqual(captured["headers"]["Anthropic-version"], "2023-06-01")
+        self.assertEqual(captured["timeout"], 9)
+
+    def test_list_models_raises_without_credentials(self):
+        with self.assertRaises(ValueError):
+            ClaudeProvider().list_models({"env": {}})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import copy
 import json
+import urllib.error
+import urllib.request
 from typing import Any
 
 PROVIDER_KEY = "claude"
@@ -146,6 +148,42 @@ class ClaudeProvider:
 
     def build_version_command(self, executable: str) -> list[str]:
         return [str(executable or DEFAULT_EXECUTABLE), "--version"]
+
+    def list_models(self, request: dict) -> list[str]:
+        env = request.get("env") if isinstance(request.get("env"), dict) else {}
+        api_key = str(env.get("ANTHROPIC_API_KEY") or "").strip()
+        auth_token = str(env.get("ANTHROPIC_AUTH_TOKEN") or "").strip()
+        if not api_key and not auth_token:
+            raise ValueError("未配置 ANTHROPIC_API_KEY 或 ANTHROPIC_AUTH_TOKEN，无法从 Claude 接口拉取模型列表。")
+        base_url = str(env.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com").strip().rstrip("/")
+        url = f"{base_url}/models" if base_url.endswith("/v1") else f"{base_url}/v1/models"
+        headers = {
+            "Accept": "application/json",
+            "anthropic-version": "2023-06-01",
+        }
+        if api_key:
+            headers["x-api-key"] = api_key
+        else:
+            headers["Authorization"] = f"Bearer {auth_token}"
+        timeout = float(request.get("timeout_seconds") or 15)
+        http_request = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(http_request, timeout=timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"拉取 Claude 模型列表失败（HTTP {exc.code}）。") from exc
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise RuntimeError(f"拉取 Claude 模型列表失败：{exc}") from exc
+        items = payload.get("data") if isinstance(payload, dict) else payload
+        if not isinstance(items, list):
+            return []
+        models: list[str] = []
+        for item in items:
+            if isinstance(item, dict) and item.get("id"):
+                models.append(str(item["id"]).strip())
+            elif isinstance(item, str) and item.strip():
+                models.append(item.strip())
+        return list(dict.fromkeys(models))
 
     def build_command(self, request: dict) -> dict:
         prompt = str(request.get("prompt") or "")
