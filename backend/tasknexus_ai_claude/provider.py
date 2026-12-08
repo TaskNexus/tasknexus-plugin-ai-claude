@@ -1,0 +1,366 @@
+"""Claude Code CLI 适配器（只依赖标准库，契约见底座 docs/RUNTIME_CONTRACT.md 第 1 节）。
+
+实测版本：Claude Code 2.1.228。
+
+命令：
+    claude -p --output-format stream-json --verbose --include-partial-messages
+           [--model <m>] [--resume <session_id>] [--permission-mode <mode>] [extra_args...]
+prompt 通过 stdin 传入（``-p`` 不带 prompt 参数时从 stdin 读取，已实测）。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from typing import Any
+
+PROVIDER_KEY = "claude"
+SERVICE_NAME = f"ai.provider.{PROVIDER_KEY}"
+DISPLAY_NAME = "Claude Code"
+DEFAULT_EXECUTABLE = "claude"
+STDERR_TAIL_CHARS = 2000
+
+PERMISSION_MODE_DEFAULT = "default"
+PERMISSION_MODE_CHOICES = ("default", "acceptEdits", "plan", "bypassPermissions")
+
+_METADATA: dict[str, Any] = {
+    "provider": PROVIDER_KEY,
+    "display_name": DISPLAY_NAME,
+    "icon": "icon-[ri--claude-line]",
+    "default_executable": DEFAULT_EXECUTABLE,
+    "supports_native_session": True,
+    "supports_model_override": True,
+    "suggested_models": ["sonnet", "opus", "fable"],
+    "secret_env_keys": ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"],
+    "option_fields": [
+        {
+            "key": "permission_mode",
+            "label": "权限模式",
+            "type": "select",
+            "choices": [
+                {"value": "default", "label": "默认（需要确认的工具会被拒绝）"},
+                {"value": "acceptEdits", "label": "自动接受文件编辑"},
+                {"value": "plan", "label": "只做规划，不修改文件"},
+                {"value": "bypassPermissions", "label": "跳过所有权限确认（危险）"},
+            ],
+            "default": PERMISSION_MODE_DEFAULT,
+            "dangerous_values": ["bypassPermissions"],
+            "description": (
+                "对应 --permission-mode，选「默认」时不传该参数。非交互模式无法弹出确认，"
+                "默认模式下需要确认的工具（如 Bash、写文件）会被直接拒绝；"
+                "bypassPermissions 会让 Agent 不经确认执行任意命令、修改任意文件，只应在隔离的 Runner 中使用。"
+            ),
+        }
+    ],
+}
+
+
+def _tail(text: str, limit: int = STDERR_TAIL_CHARS) -> str:
+    stripped = str(text or "").strip()
+    if len(stripped) <= limit:
+        return stripped
+    return stripped[-limit:]
+
+
+def _string_list(value: Any, field_name: str) -> list[str]:
+    if value in (None, ""):
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"{field_name} 必须是字符串列表。")
+    return [str(item) for item in value]
+
+
+def _stringify_tool_output(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, dict):
+                if block.get("type") == "text":
+                    parts.append(str(block.get("text") or ""))
+                elif block.get("type") == "image":
+                    parts.append("[image]")
+                else:
+                    parts.append(json.dumps(block, ensure_ascii=False))
+            else:
+                parts.append(str(block))
+        return "\n".join(parts)
+    if isinstance(content, dict):
+        return json.dumps(content, ensure_ascii=False)
+    return str(content)
+
+
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    return None
+
+
+class ClaudeProvider:
+    """无状态 Provider，解析状态保存在 ``create_parse_state()`` 返回的 dict 中。"""
+
+    def get_metadata(self) -> dict:
+        return copy.deepcopy(_METADATA)
+
+    def create_parse_state(self) -> dict:
+        return {
+            "session_id": "",
+            "error_emitted": False,
+            "current_message_id": "",
+            "streamed_message_ids": [],
+            "partial_seen": False,
+            "text_emitted": False,
+            "pending_separator": False,
+        }
+
+    def build_version_command(self, executable: str) -> list[str]:
+        return [str(executable or DEFAULT_EXECUTABLE), "--version"]
+
+    def build_command(self, request: dict) -> dict:
+        prompt = str(request.get("prompt") or "")
+        executable = str(request.get("executable") or "").strip() or DEFAULT_EXECUTABLE
+        model = str(request.get("model") or "").strip()
+        session_id = str(request.get("native_session_id") or "").strip()
+        extra_args = _string_list(request.get("extra_args"), "extra_args")
+        options = request.get("options") or {}
+        if not isinstance(options, dict):
+            raise ValueError("options 必须是对象。")
+
+        permission_mode = str(options.get("permission_mode") or PERMISSION_MODE_DEFAULT).strip()
+        if permission_mode not in PERMISSION_MODE_CHOICES:
+            raise ValueError(f"不支持的 Claude 权限模式：{permission_mode}")
+
+        argv = [
+            executable,
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+        ]
+        if model:
+            argv += ["--model", model]
+        if session_id:
+            argv += ["--resume", session_id]
+        if permission_mode != PERMISSION_MODE_DEFAULT:
+            argv += ["--permission-mode", permission_mode]
+        argv += extra_args
+        return {"argv": argv, "stdin": prompt}
+
+    # ------------------------------------------------------------------ parse
+
+    def parse_stdout_line(self, line: str, state: dict) -> list[dict]:
+        try:
+            text = str(line or "").strip()
+            if not text:
+                return []
+            payload = json.loads(text)
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(payload, dict):
+            return []
+        try:
+            return self._dispatch(payload, state)
+        except Exception:  # noqa: BLE001 - 契约要求无法解析的行返回 []
+            return []
+
+    def finalize(self, return_code: int, stderr_text: str, state: dict) -> list[dict]:
+        if return_code == 0 or state.get("error_emitted"):
+            return []
+        message = _tail(stderr_text) or f"{DISPLAY_NAME} 进程异常退出（退出码 {return_code}）。"
+        state["error_emitted"] = True
+        return [{"type": "error", "message": message}]
+
+    # --------------------------------------------------------------- helpers
+
+    def _dispatch(self, payload: dict, state: dict) -> list[dict]:
+        event_type = payload.get("type")
+        if event_type == "system":
+            if payload.get("subtype") == "init":
+                return self._session_event(payload.get("session_id"), state)
+            return []
+        if event_type == "stream_event":
+            return self._handle_stream_event(payload, state)
+        if event_type == "assistant":
+            return self._handle_assistant(payload, state)
+        if event_type == "user":
+            return self._handle_user(payload)
+        if event_type == "result":
+            return self._handle_result(payload, state)
+        return []
+
+    @staticmethod
+    def _session_event(session_id: Any, state: dict) -> list[dict]:
+        value = str(session_id or "").strip()
+        if not value or state.get("session_id"):
+            return []
+        state["session_id"] = value
+        return [{"type": "session", "native_session_id": value}]
+
+    @staticmethod
+    def _mark_streamed(state: dict) -> None:
+        state["partial_seen"] = True
+        message_id = state.get("current_message_id") or ""
+        streamed = state.setdefault("streamed_message_ids", [])
+        if message_id and message_id not in streamed:
+            streamed.append(message_id)
+
+    @staticmethod
+    def _text_delta(text: str, state: dict) -> dict:
+        if state.get("pending_separator"):
+            state["pending_separator"] = False
+            text = "\n\n" + text
+        state["text_emitted"] = True
+        return {"type": "delta", "text": text}
+
+    def _handle_stream_event(self, payload: dict, state: dict) -> list[dict]:
+        event = payload.get("event")
+        if not isinstance(event, dict):
+            return []
+        # 子 Agent（Task 工具）的流式输出带 parent_tool_use_id，不混入主回复。
+        if payload.get("parent_tool_use_id"):
+            return []
+        kind = event.get("type")
+        if kind == "message_start":
+            message = event.get("message") or {}
+            state["current_message_id"] = str(message.get("id") or "")
+            return []
+        if kind == "content_block_start":
+            block = event.get("content_block") or {}
+            if block.get("type") == "text" and state.get("text_emitted"):
+                state["pending_separator"] = True
+            return []
+        if kind != "content_block_delta":
+            return []
+        delta = event.get("delta") or {}
+        delta_type = delta.get("type")
+        if delta_type == "text_delta":
+            self._mark_streamed(state)
+            text = str(delta.get("text") or "")
+            return [self._text_delta(text, state)] if text else []
+        if delta_type == "thinking_delta":
+            self._mark_streamed(state)
+            thinking = str(delta.get("thinking") or "")
+            return [{"type": "thought", "text": thinking}] if thinking else []
+        return []
+
+    def _handle_assistant(self, payload: dict, state: dict) -> list[dict]:
+        message = payload.get("message")
+        if not isinstance(message, dict):
+            return []
+        content = message.get("content")
+        if not isinstance(content, list):
+            return []
+        is_subagent = bool(payload.get("parent_tool_use_id"))
+        message_id = str(message.get("id") or "")
+        if message_id:
+            already_streamed = message_id in (state.get("streamed_message_ids") or [])
+        else:
+            already_streamed = bool(state.get("partial_seen"))
+
+        events: list[dict] = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            block_type = str(block.get("type") or "")
+            if block_type == "text":
+                text = str(block.get("text") or "")
+                if text and not already_streamed and not is_subagent:
+                    if state.get("text_emitted"):
+                        state["pending_separator"] = True
+                    events.append(self._text_delta(text, state))
+            elif block_type == "thinking":
+                thinking = str(block.get("thinking") or "")
+                if thinking and not already_streamed and not is_subagent:
+                    events.append({"type": "thought", "text": thinking})
+            elif block_type in ("tool_use", "server_tool_use", "mcp_tool_use"):
+                events.append(
+                    {
+                        "type": "tool_call",
+                        "id": str(block.get("id") or ""),
+                        "name": str(block.get("name") or block_type),
+                        "input": block.get("input") if block.get("input") is not None else {},
+                    }
+                )
+            elif block_type.endswith("_tool_result"):
+                events.append(self._tool_result_event(block))
+        return events
+
+    def _handle_user(self, payload: dict) -> list[dict]:
+        message = payload.get("message")
+        if not isinstance(message, dict):
+            return []
+        content = message.get("content")
+        if not isinstance(content, list):
+            return []
+        events: list[dict] = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                events.append(self._tool_result_event(block))
+        return events
+
+    @staticmethod
+    def _tool_result_event(block: dict) -> dict:
+        return {
+            "type": "tool_result",
+            "id": str(block.get("tool_use_id") or block.get("id") or ""),
+            "output": _stringify_tool_output(block.get("content")),
+            "is_error": bool(block.get("is_error")),
+        }
+
+    def _handle_result(self, payload: dict, state: dict) -> list[dict]:
+        events = self._session_event(payload.get("session_id"), state)
+        subtype = str(payload.get("subtype") or "")
+        is_error = bool(payload.get("is_error")) or subtype.startswith("error")
+        result_text = payload.get("result")
+        if is_error:
+            message = ""
+            if isinstance(result_text, str) and result_text.strip():
+                message = result_text.strip()
+            else:
+                errors = payload.get("errors")
+                if isinstance(errors, list) and errors:
+                    message = "; ".join(str(item) for item in errors)
+            if not message:
+                message = f"{DISPLAY_NAME} 运行失败（{subtype or 'error'}）。"
+            state["error_emitted"] = True
+            events.append({"type": "error", "message": message})
+        elif isinstance(result_text, str):
+            events.append({"type": "message", "text": result_text})
+
+        usage_event = self._usage_event(payload)
+        if usage_event:
+            events.append(usage_event)
+        return events
+
+    @staticmethod
+    def _usage_event(payload: dict) -> dict | None:
+        usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+        event: dict[str, Any] = {}
+        input_tokens = _int_or_none(usage.get("input_tokens"))
+        cache_creation = _int_or_none(usage.get("cache_creation_input_tokens"))
+        cache_read = _int_or_none(usage.get("cache_read_input_tokens"))
+        output_tokens = _int_or_none(usage.get("output_tokens"))
+        if input_tokens is not None or cache_creation is not None or cache_read is not None:
+            # 与 Codex / Gemini 保持一致：input_tokens 为全部输入（含缓存读写），cache_read_tokens 是其中的缓存命中部分。
+            event["input_tokens"] = (input_tokens or 0) + (cache_creation or 0) + (cache_read or 0)
+        if output_tokens is not None:
+            event["output_tokens"] = output_tokens
+        if cache_read is not None:
+            event["cache_read_tokens"] = cache_read
+        cost = payload.get("total_cost_usd")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            event["cost_usd"] = float(cost)
+        duration = _int_or_none(payload.get("duration_ms"))
+        if duration is not None:
+            event["duration_ms"] = duration
+        if not event:
+            return None
+        return {"type": "usage", **event}

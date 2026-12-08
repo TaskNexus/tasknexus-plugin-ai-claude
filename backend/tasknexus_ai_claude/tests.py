@@ -1,0 +1,300 @@
+"""Claude Code Provider 测试。
+
+只导入 provider，可脱离宿主运行：在 backend 目录执行
+    python -m unittest tasknexus_ai_claude.tests -v
+fixtures/*.jsonl 是 Claude Code 2.1.228 的真实 stdout（已脱敏），其余用例中的单行 JSON 按同一格式构造。
+"""
+
+import json
+import unittest
+from pathlib import Path
+
+from .provider import PERMISSION_MODE_CHOICES, SERVICE_NAME, ClaudeProvider
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+FIRST_SESSION_ID = "34948303-c2ba-42ac-9fb5-72fe9733e4bd"
+TOOL_SESSION_ID = "4cf3e723-2ad2-40ec-aa58-f71d0953afae"
+
+
+def _request(**overrides):
+    request = {
+        "prompt": "只回复 OK",
+        "executable": "claude",
+        "model": "",
+        "native_session_id": "",
+        "extra_args": [],
+        "options": {},
+    }
+    request.update(overrides)
+    return request
+
+
+def _parse_lines(lines):
+    provider = ClaudeProvider()
+    state = provider.create_parse_state()
+    events = []
+    for line in lines:
+        events.extend(provider.parse_stdout_line(line, state))
+    return events, state
+
+
+def _parse_fixture(name):
+    return _parse_lines((FIXTURES / name).read_text(encoding="utf-8").splitlines())
+
+
+def _of(events, event_type):
+    return [event for event in events if event["type"] == event_type]
+
+
+def _joined(events, event_type):
+    return "".join(event["text"] for event in _of(events, event_type))
+
+
+class MetadataTests(unittest.TestCase):
+    def test_service_name(self):
+        self.assertEqual(SERVICE_NAME, "ai.provider.claude")
+
+    def test_metadata_fields(self):
+        metadata = ClaudeProvider().get_metadata()
+        self.assertEqual(metadata["provider"], "claude")
+        self.assertEqual(metadata["default_executable"], "claude")
+        self.assertTrue(metadata["supports_native_session"])
+        self.assertTrue(metadata["supports_model_override"])
+        self.assertEqual(
+            metadata["secret_env_keys"],
+            ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"],
+        )
+        field = metadata["option_fields"][0]
+        self.assertEqual(field["key"], "permission_mode")
+        self.assertEqual(field["type"], "select")
+        self.assertEqual(field["default"], "default")
+        self.assertEqual(field["dangerous_values"], ["bypassPermissions"])
+        self.assertEqual([choice["value"] for choice in field["choices"]], list(PERMISSION_MODE_CHOICES))
+
+    def test_metadata_is_a_copy(self):
+        provider = ClaudeProvider()
+        provider.get_metadata()["option_fields"].clear()
+        self.assertEqual(len(provider.get_metadata()["option_fields"]), 1)
+
+    def test_version_command(self):
+        self.assertEqual(ClaudeProvider().build_version_command("/usr/local/bin/claude"), ["/usr/local/bin/claude", "--version"])
+
+
+class BuildCommandTests(unittest.TestCase):
+    BASE = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+
+    def test_first_turn(self):
+        command = ClaudeProvider().build_command(_request())
+        self.assertEqual(command["argv"], self.BASE)
+        self.assertEqual(command["stdin"], "只回复 OK")
+
+    def test_prompt_never_in_argv(self):
+        command = ClaudeProvider().build_command(_request(prompt="--help 不是参数"))
+        self.assertNotIn("--help 不是参数", command["argv"])
+        self.assertEqual(command["stdin"], "--help 不是参数")
+
+    def test_resume_model_options_and_extra_args_order(self):
+        command = ClaudeProvider().build_command(
+            _request(
+                executable="/opt/bin/claude",
+                model="opus",
+                native_session_id=FIRST_SESSION_ID,
+                extra_args=["--max-budget-usd", "1"],
+                options={"permission_mode": "acceptEdits"},
+            )
+        )
+        self.assertEqual(
+            command["argv"],
+            ["/opt/bin/claude"]
+            + self.BASE[1:]
+            + ["--model", "opus", "--resume", FIRST_SESSION_ID, "--permission-mode", "acceptEdits", "--max-budget-usd", "1"],
+        )
+
+    def test_default_permission_mode_is_not_passed(self):
+        command = ClaudeProvider().build_command(_request(options={"permission_mode": "default"}))
+        self.assertNotIn("--permission-mode", command["argv"])
+
+    def test_dangerous_permission_mode(self):
+        command = ClaudeProvider().build_command(_request(options={"permission_mode": "bypassPermissions"}))
+        self.assertEqual(command["argv"][-2:], ["--permission-mode", "bypassPermissions"])
+
+    def test_invalid_options_rejected(self):
+        provider = ClaudeProvider()
+        with self.assertRaises(ValueError):
+            provider.build_command(_request(options={"permission_mode": "yolo"}))
+        with self.assertRaises(ValueError):
+            provider.build_command(_request(extra_args="--verbose"))
+
+    def test_empty_executable_falls_back_to_default(self):
+        command = ClaudeProvider().build_command(_request(executable=""))
+        self.assertEqual(command["argv"][0], "claude")
+
+
+class FixtureParseTests(unittest.TestCase):
+    def test_first_turn(self):
+        events, state = _parse_fixture("first_turn.jsonl")
+        self.assertEqual(_of(events, "session"), [{"type": "session", "native_session_id": FIRST_SESSION_ID}])
+        self.assertEqual(state["session_id"], FIRST_SESSION_ID)
+        # 有 partial messages 时，完整 assistant 消息里的 text 不能再发一次。
+        self.assertEqual([event["text"] for event in _of(events, "delta")], ["O", "K"])
+        self.assertEqual(_of(events, "message"), [{"type": "message", "text": "OK"}])
+        self.assertEqual(_of(events, "error"), [])
+        self.assertEqual(
+            _of(events, "usage"),
+            [
+                {
+                    "type": "usage",
+                    "input_tokens": 1 + 39396,
+                    "output_tokens": 2,
+                    "cache_read_tokens": 0,
+                    "cost_usd": 0.24628,
+                    "duration_ms": 3194,
+                }
+            ],
+        )
+        self.assertEqual(ClaudeProvider().finalize(0, "", state), [])
+
+    def test_resume_keeps_session_and_streams_thinking(self):
+        events, _ = _parse_fixture("resume.jsonl")
+        self.assertEqual(_of(events, "session"), [{"type": "session", "native_session_id": FIRST_SESSION_ID}])
+        self.assertEqual(_joined(events, "thought"), "The user wants exactly \"OK\" as the reply, so that's all I'll give.\n\n")
+        self.assertEqual(_joined(events, "delta"), "\"OK\" — exactly that, nothing else.")
+        self.assertEqual(_of(events, "message")[0]["text"], "\"OK\" — exactly that, nothing else.")
+        usage = _of(events, "usage")[0]
+        self.assertEqual(usage["cache_read_tokens"], 39416)
+        self.assertEqual(usage["input_tokens"], 1 + 28 + 39416)
+        self.assertEqual(usage["output_tokens"], 32)
+
+    def test_tool_call(self):
+        events, _ = _parse_fixture("tool_call.jsonl")
+        self.assertEqual(_of(events, "session")[0]["native_session_id"], TOOL_SESSION_ID)
+        self.assertEqual(
+            _of(events, "tool_call"),
+            [{"type": "tool_call", "id": "toolu_bdrk_01Mhz1qjUNSWbXx4GASSAWwc", "name": "Glob", "input": {"pattern": "*"}}],
+        )
+        self.assertEqual(
+            _of(events, "tool_result"),
+            [{"type": "tool_result", "id": "toolu_bdrk_01Mhz1qjUNSWbXx4GASSAWwc", "output": "No files found", "is_error": False}],
+        )
+        self.assertEqual(_joined(events, "delta"), "I'll list the files in the current directory.\n\nDONE")
+        self.assertEqual(_of(events, "message"), [{"type": "message", "text": "DONE"}])
+        ordered = [event["type"] for event in events if event["type"] in ("tool_call", "tool_result", "message")]
+        self.assertEqual(ordered, ["tool_call", "tool_result", "message"])
+
+
+class LineParseTests(unittest.TestCase):
+    def test_unparseable_lines_return_empty(self):
+        provider = ClaudeProvider()
+        state = provider.create_parse_state()
+        for line in [
+            "",
+            "   ",
+            "not json",
+            "{broken",
+            "[1, 2]",
+            "42",
+            '{"type": "unknown"}',
+            '{"type": "stream_event", "event": "oops"}',
+            '{"type": "assistant", "message": null}',
+            '{"type": "assistant", "message": {"content": "text"}}',
+            '{"type": "user", "message": {"content": "plain prompt"}}',
+            '{"type": "system", "subtype": "status", "status": "requesting"}',
+        ]:
+            self.assertEqual(provider.parse_stdout_line(line, state), [], line)
+        self.assertEqual(provider.parse_stdout_line(None, state), [])
+
+    def test_assistant_text_without_partial_messages_becomes_delta(self):
+        events, _ = _parse_lines(
+            [
+                json.dumps({"type": "assistant", "message": {"id": "msg_1", "content": [
+                    {"type": "thinking", "thinking": "想一想"},
+                    {"type": "text", "text": "第一段"},
+                ]}}),
+                json.dumps({"type": "assistant", "message": {"id": "msg_2", "content": [{"type": "text", "text": "第二段"}]}}),
+            ]
+        )
+        self.assertEqual(_joined(events, "thought"), "想一想")
+        self.assertEqual(_joined(events, "delta"), "第一段\n\n第二段")
+
+    def test_session_emitted_once(self):
+        init = json.dumps({"type": "system", "subtype": "init", "session_id": "s-1"})
+        result = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "ok", "session_id": "s-2"})
+        events, _ = _parse_lines([init, init, result])
+        self.assertEqual(_of(events, "session"), [{"type": "session", "native_session_id": "s-1"}])
+
+    def test_session_from_result_when_init_missing(self):
+        result = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "ok", "session_id": "s-9"})
+        events, _ = _parse_lines([result])
+        self.assertEqual(_of(events, "session"), [{"type": "session", "native_session_id": "s-9"}])
+
+    def test_tool_result_list_content_and_error_flag(self):
+        line = json.dumps({"type": "user", "message": {"role": "user", "content": [{
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "is_error": True,
+            "content": [{"type": "text", "text": "permission denied"}, {"type": "image", "source": {}}],
+        }]}})
+        events, _ = _parse_lines([line])
+        self.assertEqual(events, [{"type": "tool_result", "id": "toolu_1", "output": "permission denied\n[image]", "is_error": True}])
+
+    def test_subagent_stream_is_not_mixed_into_reply(self):
+        line = json.dumps({
+            "type": "stream_event",
+            "parent_tool_use_id": "toolu_task",
+            "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "子任务输出"}},
+        })
+        events, _ = _parse_lines([line])
+        self.assertEqual(events, [])
+
+    def test_error_result(self):
+        provider = ClaudeProvider()
+        state = provider.create_parse_state()
+        events = provider.parse_stdout_line(json.dumps({
+            "type": "result",
+            "subtype": "success",
+            "is_error": True,
+            "result": "Invalid API key · Please run /login",
+            "session_id": "s-err",
+            "duration_ms": 12,
+            "total_cost_usd": 0,
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        }), state)
+        self.assertEqual(_of(events, "error"), [{"type": "error", "message": "Invalid API key · Please run /login"}])
+        self.assertEqual(_of(events, "message"), [])
+        self.assertEqual(_of(events, "usage")[0]["duration_ms"], 12)
+        # 已经产生过 error，非零退出码不再重复报错。
+        self.assertEqual(provider.finalize(1, "boom", state), [])
+
+    def test_error_during_execution_uses_errors_list(self):
+        events, _ = _parse_lines([json.dumps({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "errors": ["first", "second"],
+        })])
+        self.assertEqual(_of(events, "error"), [{"type": "error", "message": "first; second"}])
+
+
+class FinalizeTests(unittest.TestCase):
+    def test_success_returns_nothing(self):
+        provider = ClaudeProvider()
+        self.assertEqual(provider.finalize(0, "warning on stderr", provider.create_parse_state()), [])
+
+    def test_non_zero_exit_uses_stderr_tail(self):
+        provider = ClaudeProvider()
+        stderr = "x" * 5000 + "No conversation found with session ID: abc"
+        events = provider.finalize(1, stderr, provider.create_parse_state())
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["type"], "error")
+        self.assertTrue(events[0]["message"].endswith("No conversation found with session ID: abc"))
+        self.assertLessEqual(len(events[0]["message"]), 2000)
+
+    def test_non_zero_exit_without_stderr(self):
+        provider = ClaudeProvider()
+        events = provider.finalize(137, "", provider.create_parse_state())
+        self.assertEqual(events[0]["type"], "error")
+        self.assertIn("137", events[0]["message"])
+
+
+if __name__ == "__main__":
+    unittest.main()
