@@ -62,7 +62,16 @@ class MetadataTests(unittest.TestCase):
         self.assertTrue(metadata["supports_model_override"])
         self.assertEqual(
             metadata["secret_env_keys"],
-            ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"],
+            ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+        )
+        credential_types = {field["key"]: field["type"] for field in metadata["credential_fields"]}
+        self.assertEqual(
+            credential_types,
+            {
+                "ANTHROPIC_API_KEY": "secret",
+                "ANTHROPIC_AUTH_TOKEN": "secret",
+                "ANTHROPIC_BASE_URL": "url",
+            },
         )
         field = metadata["option_fields"][0]
         self.assertEqual(field["key"], "permission_mode")
@@ -294,6 +303,31 @@ class FinalizeTests(unittest.TestCase):
         events = provider.finalize(137, "", provider.create_parse_state())
         self.assertEqual(events[0]["type"], "error")
         self.assertIn("137", events[0]["message"])
+
+
+    def test_dynamic_mcp_command_and_temp_file(self):
+        provider = ClaudeProvider()
+        self.assertTrue(provider.get_metadata()["supports_dynamic_mcp"])
+        command = provider.build_command(
+            {
+                "prompt": "hi",
+                "runtime_dir": "/data/workspaces/1/.tn_runtime/9",
+                "mcp_servers": [
+                    {
+                        "name": "gat",
+                        "transport": "http",
+                        "url": "http://backend:8000/api/plugins/autotest/devices/3/mcp/",
+                        "headers": {"Authorization": "Bearer secret-lease"},
+                    }
+                ],
+            }
+        )
+        self.assertIn("--mcp-config", command["argv"])
+        self.assertIn("/data/workspaces/1/.tn_runtime/9/mcp.json", command["argv"])
+        self.assertEqual(len(command["temp_files"]), 1)
+        payload = json.loads(command["temp_files"][0]["content"])
+        self.assertEqual(payload["mcpServers"]["gat"]["type"], "http")
+        self.assertEqual(payload["mcpServers"]["gat"]["headers"]["Authorization"], "Bearer secret-lease")
 
 
 if __name__ == "__main__":
