@@ -88,6 +88,16 @@ class MetadataTests(unittest.TestCase):
     def test_version_command(self):
         self.assertEqual(ClaudeProvider().build_version_command("/usr/local/bin/claude"), ["/usr/local/bin/claude", "--version"])
 
+    def test_option_scope_and_presets(self):
+        provider = ClaudeProvider()
+        metadata = provider.get_metadata()
+        self.assertEqual(metadata["option_fields"][0]["scope"], "runtime")
+        self.assertEqual(metadata["supported_presets"], {"execution_mode": ["read_only", "workspace_edit", "auto"]})
+        self.assertEqual(provider.resolve_presets({"execution_mode": "read_only"}), {"permission_mode": "plan"})
+        self.assertEqual(provider.resolve_presets({"execution_mode": "workspace_edit"}), {"permission_mode": "acceptEdits"})
+        self.assertEqual(provider.resolve_presets({"execution_mode": "auto"}), {"permission_mode": "bypassPermissions"})
+        self.assertEqual(provider.resolve_presets({"reasoning_effort": "high"}), {})
+
 
 class BuildCommandTests(unittest.TestCase):
     BASE = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]

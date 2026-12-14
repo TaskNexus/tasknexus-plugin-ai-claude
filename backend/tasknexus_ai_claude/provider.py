@@ -34,6 +34,9 @@ _METADATA: dict[str, Any] = {
     "supports_native_session": True,
     "supports_model_override": True,
     "supports_dynamic_mcp": True,
+    "supported_presets": {
+        "execution_mode": ["read_only", "workspace_edit", "auto"],
+    },
     "suggested_models": ["sonnet", "opus", "fable"],
     "credential_fields": [
         {
@@ -64,6 +67,7 @@ _METADATA: dict[str, Any] = {
             "key": "permission_mode",
             "label": "权限模式",
             "type": "select",
+            "scope": "runtime",
             "choices": [
                 {"value": "default", "label": "默认（需要确认的工具会被拒绝）"},
                 {"value": "acceptEdits", "label": "自动接受文件编辑"},
@@ -135,6 +139,18 @@ class ClaudeProvider:
 
     def get_metadata(self) -> dict:
         return copy.deepcopy(_METADATA)
+
+    def resolve_presets(self, presets: dict) -> dict:
+        resolved: dict[str, Any] = {}
+        execution_mode = str(presets.get("execution_mode") or "").strip()
+        mode_map = {
+            "read_only": "plan",
+            "workspace_edit": "acceptEdits",
+            "auto": "bypassPermissions",
+        }
+        if execution_mode in mode_map:
+            resolved["permission_mode"] = mode_map[execution_mode]
+        return resolved
 
     def create_parse_state(self) -> dict:
         return {
