@@ -387,5 +387,28 @@ class ListModelsTests(unittest.TestCase):
             ClaudeProvider().list_models({"env": {}})
 
 
+class AuthTests(unittest.TestCase):
+    def test_auth_commands_and_parsers(self):
+        provider = ClaudeProvider()
+        self.assertEqual(
+            provider.build_auth_login_command("claude", {"account_type": "console"}),
+            {"argv": ["claude", "auth", "login", "--console"], "use_pty": True, "flow": "browser_code"},
+        )
+        self.assertEqual(provider.build_auth_status_command("claude"), ["claude", "auth", "status", "--json"])
+        self.assertEqual(provider.build_auth_logout_command("claude"), ["claude", "auth", "logout"])
+        parsed = provider.parse_auth_output(
+            "If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true\nPaste code here if prompted > "
+        )
+        self.assertEqual(parsed["auth_url"], "https://claude.com/cai/oauth/authorize?code=true")
+        self.assertTrue(parsed["needs_input"])
+        status = provider.parse_auth_status(
+            0,
+            json.dumps({"loggedIn": True, "authMethod": "claudeai", "email": "claude@example.com"}),
+            "",
+        )
+        self.assertTrue(status["logged_in"])
+        self.assertEqual(status["account"], "claude@example.com")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -12,9 +12,13 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import urllib.error
 import urllib.request
 from typing import Any
+
+_ANSI_PATTERN = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+_HTTPS_URL_PATTERN = re.compile(r"https://[^\s<>\"'`\x00-\x1f]+")
 
 PROVIDER_KEY = "claude"
 SERVICE_NAME = f"ai.provider.{PROVIDER_KEY}"
@@ -62,6 +66,32 @@ _METADATA: dict[str, Any] = {
         },
     ],
     "secret_env_keys": ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+    "auth": {
+        "modes": ["api_key", "browser_oauth"],
+        "default_mode": "api_key",
+        "browser_login": {
+            "supported": True,
+            "flow": "browser_code",
+            "label": "Anthropic 账号浏览器登录",
+            "description": "在 Runner 容器中运行 claude auth login，打开浏览器完成登录后将页面返回的授权码粘贴回填。",
+            "input_placeholder": "粘贴浏览器返回的授权码（Code）",
+            "supports_status": True,
+            "supports_logout": True,
+            "options": [
+                {
+                    "key": "account_type",
+                    "label": "账号类型",
+                    "type": "select",
+                    "default": "claudeai",
+                    "choices": [
+                        {"value": "claudeai", "label": "Claude 订阅账号（--claudeai）"},
+                        {"value": "console", "label": "Anthropic Console API 计费（--console）"},
+                    ],
+                    "description": "选择使用 Claude 订阅额度还是 Console 按量计费登录。",
+                },
+            ],
+        },
+    },
     "option_fields": [
         {
             "key": "permission_mode",
@@ -165,6 +195,70 @@ class ClaudeProvider:
 
     def build_version_command(self, executable: str) -> list[str]:
         return [str(executable or DEFAULT_EXECUTABLE), "--version"]
+
+    def build_auth_login_command(self, executable: str, login_options: dict | None = None) -> dict:
+        options = login_options if isinstance(login_options, dict) else {}
+        account_type = str(options.get("account_type") or "claudeai").strip()
+        if account_type not in ("claudeai", "console"):
+            raise ValueError(f"不支持的 Claude 登录账号类型：{account_type}")
+        flag = "--console" if account_type == "console" else "--claudeai"
+        return {
+            "argv": [str(executable or DEFAULT_EXECUTABLE), "auth", "login", flag],
+            "use_pty": True,
+            "flow": "browser_code",
+        }
+
+    def parse_auth_output(self, output: str) -> dict:
+        cleaned = _ANSI_PATTERN.sub("", str(output or ""))
+        auth_url = ""
+        for match in _HTTPS_URL_PATTERN.finditer(cleaned):
+            candidate = match.group(0).rstrip(".,;:!?)]}'\"")
+            if "claude.com" in candidate or "anthropic.com" in candidate or not auth_url:
+                auth_url = candidate
+                if "claude.com" in candidate or "anthropic.com" in candidate:
+                    break
+        lowered = cleaned.lower()
+        needs_input = "paste code" in lowered or "enter code" in lowered or bool(auth_url)
+        return {
+            "auth_url": auth_url,
+            "user_code": "",
+            "needs_input": needs_input,
+            "input_prompt": "在浏览器完成授权后，将页面显示的授权码粘贴到下方并提交。",
+            "hint": "",
+        }
+
+    def build_auth_status_command(self, executable: str) -> list[str]:
+        return [str(executable or DEFAULT_EXECUTABLE), "auth", "status", "--json"]
+
+    def parse_auth_status(self, return_code: int, stdout: str, stderr: str) -> dict:
+        cleaned = _ANSI_PATTERN.sub("", str(stdout or "")).strip()
+        try:
+            payload = json.loads(cleaned) if cleaned else {}
+        except ValueError:
+            payload = {}
+        if isinstance(payload, dict) and payload:
+            logged_in = bool(payload.get("loggedIn"))
+            account = str(payload.get("email") or payload.get("orgName") or "").strip()
+            raw_method = str(payload.get("authMethod") or ("browser_oauth" if logged_in else "none"))
+            auth_method = "api_key" if "api" in raw_method.lower() else ("browser_oauth" if logged_in else "none")
+            return {
+                "logged_in": logged_in,
+                "auth_method": auth_method,
+                "account": account,
+                "detail": str(payload.get("subscriptionType") or raw_method),
+                "error": "",
+            }
+        detail = _ANSI_PATTERN.sub("", f"{stdout or ''}\n{stderr or ''}").strip()[:300]
+        return {
+            "logged_in": return_code == 0,
+            "auth_method": "browser_oauth" if return_code == 0 else "none",
+            "account": "",
+            "detail": detail,
+            "error": "",
+        }
+
+    def build_auth_logout_command(self, executable: str) -> list[str]:
+        return [str(executable or DEFAULT_EXECUTABLE), "auth", "logout"]
 
     def list_models(self, request: dict) -> list[str]:
         env = request.get("env") if isinstance(request.get("env"), dict) else {}
