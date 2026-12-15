@@ -328,10 +328,11 @@ class ClaudeProvider:
             argv += ["--model", model]
         if session_id:
             argv += ["--resume", session_id]
-        if permission_mode != PERMISSION_MODE_DEFAULT:
+        mcp_servers = request.get("mcp_servers") or []
+        plan_with_mcp = permission_mode == "plan" and bool(mcp_servers)
+        if permission_mode != PERMISSION_MODE_DEFAULT and not plan_with_mcp:
             argv += ["--permission-mode", permission_mode]
         temp_files: list[dict[str, str]] = []
-        mcp_servers = request.get("mcp_servers") or []
         if mcp_servers:
             runtime_dir = str(request.get("runtime_dir") or "").strip().rstrip("/")
             if not runtime_dir:
@@ -351,11 +352,16 @@ class ClaudeProvider:
                 }
             )
             argv += ["--mcp-config", f"{runtime_dir}/mcp.json"]
-            if permission_mode == "plan":
-                allowed_tools = ["Read", "Glob", "Grep"] + [
+            if plan_with_mcp:
+                allowed_tools = ["Read", "Glob", "Grep", "ToolSearch"] + [
                     f"mcp__{str(server['name'])}__*" for server in mcp_servers
                 ]
-                argv += ["--allowedTools", ",".join(allowed_tools)]
+                argv += [
+                    "--allowedTools",
+                    ",".join(allowed_tools),
+                    "--disallowedTools",
+                    "Edit,Write,NotebookEdit,Bash",
+                ]
         argv += extra_args
         result: dict[str, Any] = {"argv": argv, "stdin": prompt}
         if temp_files:

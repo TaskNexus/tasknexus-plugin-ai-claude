@@ -357,10 +357,13 @@ class FinalizeTests(unittest.TestCase):
                 ],
             }
         )
-        self.assertIn("--permission-mode", command["argv"])
+        self.assertNotIn("--permission-mode", command["argv"])
         self.assertIn("--allowedTools", command["argv"])
         allowed_index = command["argv"].index("--allowedTools")
-        self.assertEqual(command["argv"][allowed_index + 1], "Read,Glob,Grep,mcp__tasknexus__*")
+        self.assertEqual(command["argv"][allowed_index + 1], "Read,Glob,Grep,ToolSearch,mcp__tasknexus__*")
+        self.assertIn("--disallowedTools", command["argv"])
+        disallowed_index = command["argv"].index("--disallowedTools")
+        self.assertEqual(command["argv"][disallowed_index + 1], "Edit,Write,NotebookEdit,Bash")
 
 
 class ListModelsTests(unittest.TestCase):
