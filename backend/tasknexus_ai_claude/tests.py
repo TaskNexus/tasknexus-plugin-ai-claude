@@ -338,6 +338,29 @@ class FinalizeTests(unittest.TestCase):
         payload = json.loads(command["temp_files"][0]["content"])
         self.assertEqual(payload["mcpServers"]["gat"]["type"], "http")
         self.assertEqual(payload["mcpServers"]["gat"]["headers"]["Authorization"], "Bearer secret-lease")
+        self.assertNotIn("--allowedTools", command["argv"])
+
+    def test_plan_mode_with_dynamic_mcp_allows_readonly_and_mcp_tools(self):
+        provider = ClaudeProvider()
+        command = provider.build_command(
+            {
+                "prompt": "hi",
+                "runtime_dir": "__TN_RUNTIME_DIR__",
+                "options": {"permission_mode": "plan"},
+                "mcp_servers": [
+                    {
+                        "name": "tasknexus",
+                        "transport": "http",
+                        "url": "http://wf.devops.gem.io/mcp",
+                        "headers": {"Authorization": "Bearer tnpat_test"},
+                    }
+                ],
+            }
+        )
+        self.assertIn("--permission-mode", command["argv"])
+        self.assertIn("--allowedTools", command["argv"])
+        allowed_index = command["argv"].index("--allowedTools")
+        self.assertEqual(command["argv"][allowed_index + 1], "Read,Glob,Grep,mcp__tasknexus__*")
 
 
 class ListModelsTests(unittest.TestCase):

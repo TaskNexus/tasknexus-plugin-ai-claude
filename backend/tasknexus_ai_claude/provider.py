@@ -351,6 +351,11 @@ class ClaudeProvider:
                 }
             )
             argv += ["--mcp-config", f"{runtime_dir}/mcp.json"]
+            if permission_mode == "plan":
+                allowed_tools = ["Read", "Glob", "Grep"] + [
+                    f"mcp__{str(server['name'])}__*" for server in mcp_servers
+                ]
+                argv += ["--allowedTools", ",".join(allowed_tools)]
         argv += extra_args
         result: dict[str, Any] = {"argv": argv, "stdin": prompt}
         if temp_files:
