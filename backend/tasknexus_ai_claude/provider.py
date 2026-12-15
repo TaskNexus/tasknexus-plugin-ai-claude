@@ -28,6 +28,32 @@ STDERR_TAIL_CHARS = 2000
 
 PERMISSION_MODE_DEFAULT = "default"
 PERMISSION_MODE_CHOICES = ("default", "acceptEdits", "plan", "bypassPermissions")
+EFFORT_DEFAULT = "default"
+EFFORT_CHOICES = ("default", "low", "medium", "high", "max")
+PLAN_MCP_DISALLOWED_TOOLS = (
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "Bash",
+    "Task",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "EnterWorktree",
+    "ExitWorktree",
+    "ListAgents",
+    "ListMcpResourcesTool",
+    "ReadMcpResourceDirTool",
+    "ReadMcpResourceTool",
+    "ReportFindings",
+    "ScheduleWakeup",
+    "SendMessage",
+    "Skill",
+    "TaskStop",
+    "WebFetch",
+    "WebSearch",
+    "Workflow",
+)
 
 _METADATA: dict[str, Any] = {
     "provider": PROVIDER_KEY,
@@ -40,6 +66,7 @@ _METADATA: dict[str, Any] = {
     "supports_dynamic_mcp": True,
     "supported_presets": {
         "execution_mode": ["read_only", "workspace_edit", "auto"],
+        "reasoning_effort": ["low", "medium", "high", "max"],
     },
     "suggested_models": ["sonnet", "opus", "fable"],
     "credential_fields": [
@@ -111,7 +138,41 @@ _METADATA: dict[str, Any] = {
                 "默认模式下需要确认的工具（如 Bash、写文件）会被直接拒绝；"
                 "bypassPermissions 会让 Agent 不经确认执行任意命令、修改任意文件，只应在隔离的 Runner 中使用。"
             ),
-        }
+        },
+        {
+            "key": "effort",
+            "label": "推理强度",
+            "type": "select",
+            "scope": "runtime",
+            "choices": [
+                {"value": "default", "label": "默认"},
+                {"value": "low", "label": "低（low）"},
+                {"value": "medium", "label": "中（medium）"},
+                {"value": "high", "label": "高（high）"},
+                {"value": "max", "label": "最高（max）"},
+            ],
+            "default": EFFORT_DEFAULT,
+            "dangerous_values": [],
+            "description": "对应 --effort，选「默认」时不传该参数。",
+        },
+        {
+            "key": "disable_tool_search",
+            "label": "禁用工具延迟加载",
+            "type": "bool",
+            "scope": "runtime",
+            "default": False,
+            "dangerous_values": [],
+            "description": "开启后注入 ENABLE_TOOL_SEARCH=false 并移除 ToolSearch，仅建议在已裁剪 MCP 工具白名单时启用。",
+        },
+        {
+            "key": "disable_slash_commands",
+            "label": "禁用 Slash 命令与内置技能",
+            "type": "bool",
+            "scope": "runtime",
+            "default": False,
+            "dangerous_values": [],
+            "description": "对应 --disable-slash-commands，用于缩减自动化任务的首轮上下文开销。",
+        },
     ],
 }
 
@@ -180,6 +241,9 @@ class ClaudeProvider:
         }
         if execution_mode in mode_map:
             resolved["permission_mode"] = mode_map[execution_mode]
+        reasoning_effort = str(presets.get("reasoning_effort") or "").strip()
+        if reasoning_effort in ("low", "medium", "high", "max"):
+            resolved["effort"] = reasoning_effort
         return resolved
 
     def create_parse_state(self) -> dict:
@@ -315,6 +379,11 @@ class ClaudeProvider:
         permission_mode = str(options.get("permission_mode") or PERMISSION_MODE_DEFAULT).strip()
         if permission_mode not in PERMISSION_MODE_CHOICES:
             raise ValueError(f"不支持的 Claude 权限模式：{permission_mode}")
+        effort = str(options.get("effort") or EFFORT_DEFAULT).strip()
+        if effort not in EFFORT_CHOICES:
+            raise ValueError(f"不支持的 Claude 推理强度：{effort}")
+        disable_tool_search = bool(options.get("disable_tool_search"))
+        disable_slash_commands = bool(options.get("disable_slash_commands"))
 
         argv = [
             executable,
@@ -328,6 +397,10 @@ class ClaudeProvider:
             argv += ["--model", model]
         if session_id:
             argv += ["--resume", session_id]
+        if effort != EFFORT_DEFAULT:
+            argv += ["--effort", effort]
+        if disable_slash_commands:
+            argv.append("--disable-slash-commands")
         mcp_servers = request.get("mcp_servers") or []
         plan_with_mcp = permission_mode == "plan" and bool(mcp_servers)
         if permission_mode != PERMISSION_MODE_DEFAULT and not plan_with_mcp:
@@ -351,21 +424,26 @@ class ClaudeProvider:
                     "mode": "0600",
                 }
             )
-            argv += ["--mcp-config", f"{runtime_dir}/mcp.json"]
+            argv += ["--mcp-config", f"{runtime_dir}/mcp.json", "--strict-mcp-config"]
             if plan_with_mcp:
-                allowed_tools = ["Read", "Glob", "Grep", "ToolSearch"] + [
+                builtin_allowed = ["Read", "Glob", "Grep"]
+                if not disable_tool_search:
+                    builtin_allowed.append("ToolSearch")
+                allowed_tools = builtin_allowed + [
                     f"mcp__{str(server['name'])}__*" for server in mcp_servers
                 ]
                 argv += [
                     "--allowedTools",
                     ",".join(allowed_tools),
                     "--disallowedTools",
-                    "Edit,Write,NotebookEdit,Bash",
+                    ",".join(PLAN_MCP_DISALLOWED_TOOLS),
                 ]
         argv += extra_args
         result: dict[str, Any] = {"argv": argv, "stdin": prompt}
         if temp_files:
             result["temp_files"] = temp_files
+        if disable_tool_search:
+            result["env"] = {"ENABLE_TOOL_SEARCH": "false"}
         return result
 
     # ------------------------------------------------------------------ parse
@@ -555,6 +633,22 @@ class ClaudeProvider:
         return events
 
     @staticmethod
+    def _has_untrusted_cost(payload: dict) -> bool:
+        for key in ("modelUsage", "model_usage_since_last_result"):
+            model_usage = payload.get(key)
+            if not isinstance(model_usage, dict):
+                continue
+            for model_name, entry in model_usage.items():
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("costBasis") or "").strip().lower() == "unknown":
+                    return True
+                canonical = str(entry.get("canonicalModel") or model_name or "").strip().lower()
+                if canonical and not canonical.startswith("claude"):
+                    return True
+        return False
+
+    @staticmethod
     def _usage_event(payload: dict) -> dict | None:
         usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
         event: dict[str, Any] = {}
@@ -563,14 +657,17 @@ class ClaudeProvider:
         cache_read = _int_or_none(usage.get("cache_read_input_tokens"))
         output_tokens = _int_or_none(usage.get("output_tokens"))
         if input_tokens is not None or cache_creation is not None or cache_read is not None:
-            # 与 Codex / Gemini 保持一致：input_tokens 为全部输入（含缓存读写），cache_read_tokens 是其中的缓存命中部分。
             event["input_tokens"] = (input_tokens or 0) + (cache_creation or 0) + (cache_read or 0)
         if output_tokens is not None:
             event["output_tokens"] = output_tokens
         if cache_read is not None:
             event["cache_read_tokens"] = cache_read
         cost = payload.get("total_cost_usd")
-        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+        if (
+            isinstance(cost, (int, float))
+            and not isinstance(cost, bool)
+            and not ClaudeProvider._has_untrusted_cost(payload)
+        ):
             event["cost_usd"] = float(cost)
         duration = _int_or_none(payload.get("duration_ms"))
         if duration is not None:

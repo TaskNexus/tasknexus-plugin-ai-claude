@@ -9,7 +9,7 @@ import json
 import unittest
 from pathlib import Path
 
-from .provider import PERMISSION_MODE_CHOICES, SERVICE_NAME, ClaudeProvider
+from .provider import PERMISSION_MODE_CHOICES, PLAN_MCP_DISALLOWED_TOOLS, SERVICE_NAME, ClaudeProvider
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 FIRST_SESSION_ID = "34948303-c2ba-42ac-9fb5-72fe9733e4bd"
@@ -83,7 +83,7 @@ class MetadataTests(unittest.TestCase):
     def test_metadata_is_a_copy(self):
         provider = ClaudeProvider()
         provider.get_metadata()["option_fields"].clear()
-        self.assertEqual(len(provider.get_metadata()["option_fields"]), 1)
+        self.assertEqual(len(provider.get_metadata()["option_fields"]), 4)
 
     def test_version_command(self):
         self.assertEqual(ClaudeProvider().build_version_command("/usr/local/bin/claude"), ["/usr/local/bin/claude", "--version"])
@@ -92,11 +92,17 @@ class MetadataTests(unittest.TestCase):
         provider = ClaudeProvider()
         metadata = provider.get_metadata()
         self.assertEqual(metadata["option_fields"][0]["scope"], "runtime")
-        self.assertEqual(metadata["supported_presets"], {"execution_mode": ["read_only", "workspace_edit", "auto"]})
+        self.assertEqual(
+            metadata["supported_presets"],
+            {
+                "execution_mode": ["read_only", "workspace_edit", "auto"],
+                "reasoning_effort": ["low", "medium", "high", "max"],
+            },
+        )
         self.assertEqual(provider.resolve_presets({"execution_mode": "read_only"}), {"permission_mode": "plan"})
         self.assertEqual(provider.resolve_presets({"execution_mode": "workspace_edit"}), {"permission_mode": "acceptEdits"})
         self.assertEqual(provider.resolve_presets({"execution_mode": "auto"}), {"permission_mode": "bypassPermissions"})
-        self.assertEqual(provider.resolve_presets({"reasoning_effort": "high"}), {})
+        self.assertEqual(provider.resolve_presets({"reasoning_effort": "high"}), {"effort": "high"})
 
 
 class BuildCommandTests(unittest.TestCase):
@@ -142,7 +148,28 @@ class BuildCommandTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             provider.build_command(_request(options={"permission_mode": "yolo"}))
         with self.assertRaises(ValueError):
+            provider.build_command(_request(options={"effort": "extreme"}))
+        with self.assertRaises(ValueError):
             provider.build_command(_request(extra_args="--verbose"))
+
+    def test_effort_and_context_trim_options(self):
+        provider = ClaudeProvider()
+        command = provider.build_command(
+            _request(
+                options={
+                    "effort": "medium",
+                    "disable_tool_search": True,
+                    "disable_slash_commands": True,
+                }
+            )
+        )
+        self.assertEqual(command["argv"], self.BASE + ["--effort", "medium", "--disable-slash-commands"])
+        self.assertEqual(command["env"], {"ENABLE_TOOL_SEARCH": "false"})
+
+    def test_default_effort_is_not_passed(self):
+        command = ClaudeProvider().build_command(_request(options={"effort": "default"}))
+        self.assertNotIn("--effort", command["argv"])
+        self.assertNotIn("env", command)
 
     def test_empty_executable_falls_back_to_default(self):
         command = ClaudeProvider().build_command(_request(executable=""))
@@ -293,6 +320,30 @@ class LineParseTests(unittest.TestCase):
         })])
         self.assertEqual(_of(events, "error"), [{"type": "error", "message": "first; second"}])
 
+    def test_usage_omits_cost_for_unknown_basis_or_non_claude_model(self):
+        unknown_basis = json.dumps({
+            "type": "result",
+            "subtype": "success",
+            "result": "ok",
+            "total_cost_usd": 1.0144,
+            "usage": {"input_tokens": 100, "cache_read_input_tokens": 200, "output_tokens": 50},
+            "modelUsage": {"deepseek-v4-pro": {"canonicalModel": "deepseek-v4-pro", "costBasis": "unknown"}},
+        })
+        events, _ = _parse_lines([unknown_basis])
+        self.assertNotIn("cost_usd", _of(events, "usage")[0])
+        self.assertEqual(_of(events, "usage")[0]["input_tokens"], 300)
+
+        non_claude = json.dumps({
+            "type": "result",
+            "subtype": "success",
+            "result": "ok",
+            "total_cost_usd": 0.5,
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+            "model_usage_since_last_result": {"deepseek-flash": {"canonicalModel": "deepseek-flash"}},
+        })
+        events, _ = _parse_lines([non_claude])
+        self.assertNotIn("cost_usd", _of(events, "usage")[0])
+
 
 class FinalizeTests(unittest.TestCase):
     def test_success_returns_nothing(self):
@@ -334,6 +385,7 @@ class FinalizeTests(unittest.TestCase):
         )
         self.assertIn("--mcp-config", command["argv"])
         self.assertIn("/data/workspaces/1/.tn_runtime/9/mcp.json", command["argv"])
+        self.assertIn("--strict-mcp-config", command["argv"])
         self.assertEqual(len(command["temp_files"]), 1)
         payload = json.loads(command["temp_files"][0]["content"])
         self.assertEqual(payload["mcpServers"]["gat"]["type"], "http")
@@ -358,12 +410,33 @@ class FinalizeTests(unittest.TestCase):
             }
         )
         self.assertNotIn("--permission-mode", command["argv"])
+        self.assertIn("--strict-mcp-config", command["argv"])
         self.assertIn("--allowedTools", command["argv"])
         allowed_index = command["argv"].index("--allowedTools")
         self.assertEqual(command["argv"][allowed_index + 1], "Read,Glob,Grep,ToolSearch,mcp__tasknexus__*")
         self.assertIn("--disallowedTools", command["argv"])
         disallowed_index = command["argv"].index("--disallowedTools")
-        self.assertEqual(command["argv"][disallowed_index + 1], "Edit,Write,NotebookEdit,Bash")
+        self.assertEqual(command["argv"][disallowed_index + 1], ",".join(PLAN_MCP_DISALLOWED_TOOLS))
+
+    def test_plan_mode_with_disable_tool_search_drops_tool_search(self):
+        provider = ClaudeProvider()
+        command = provider.build_command(
+            {
+                "prompt": "hi",
+                "runtime_dir": "__TN_RUNTIME_DIR__",
+                "options": {"permission_mode": "plan", "disable_tool_search": True},
+                "mcp_servers": [
+                    {
+                        "name": "tasknexus",
+                        "transport": "http",
+                        "url": "http://wf.devops.gem.io/mcp",
+                    }
+                ],
+            }
+        )
+        allowed_index = command["argv"].index("--allowedTools")
+        self.assertEqual(command["argv"][allowed_index + 1], "Read,Glob,Grep,mcp__tasknexus__*")
+        self.assertEqual(command["env"], {"ENABLE_TOOL_SEARCH": "false"})
 
 
 class ListModelsTests(unittest.TestCase):
