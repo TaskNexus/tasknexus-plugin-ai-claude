@@ -485,6 +485,21 @@ class ListModelsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ClaudeProvider().list_models({"env": {}})
 
+    def test_build_list_models_http_request_and_parse_response(self):
+        provider = ClaudeProvider()
+        spec = provider.build_list_models_http_request({
+            "ANTHROPIC_AUTH_TOKEN": "tok-claude",
+            "ANTHROPIC_BASE_URL": "https://proxy.example.com/v1/",
+        })
+        self.assertEqual(spec["url"], "https://proxy.example.com/v1/models")
+        self.assertEqual(spec["headers"]["Authorization"], "Bearer tok-claude")
+        self.assertEqual(spec["headers"]["anthropic-version"], "2023-06-01")
+        models = provider.parse_models_http_response(
+            json.dumps({"data": [{"id": "claude-sonnet-4-6"}, {"id": "claude-opus-4-6"}]})
+        )
+        self.assertEqual(models, ["claude-sonnet-4-6", "claude-opus-4-6"])
+        self.assertEqual(provider.parse_models_http_response("not-json"), [])
+
 
 class AuthTests(unittest.TestCase):
     def test_auth_commands_and_parsers(self):
