@@ -1,7 +1,7 @@
 {
   "id": "ai_claude",
   "name": "AI Agent：Claude Code",
-  "version": "1.4.0",
+  "version": "2.0.0",
   "description": "为 AI 底座插件提供 Claude Code CLI 适配：命令构造、stream-json 解析与原生续聊（服务 ai.provider.claude）。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-ai-claude",
@@ -13,9 +13,9 @@
     "claude"
   ],
   "min_platform_version": "1.0.0",
-  "sdk_version": "^2.7.0",
+  "sdk_version": "^2.8.0",
   "dependencies": {
-    "ai": "^2.0.0"
+    "ai": "^3.0.0"
   },
   "backend": {
     "entry": "tasknexus_ai_claude.plugin:AiClaudePlugin",
